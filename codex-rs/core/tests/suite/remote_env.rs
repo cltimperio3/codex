@@ -47,7 +47,7 @@ async fn unified_exec_test(server: &wiremock::MockServer) -> Result<TestCodex> {
             "unified exec should enable for test: {result:?}",
         );
     });
-    builder.build_remote_aware(server).await
+    builder.build_remote_and_local_aware(server).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
