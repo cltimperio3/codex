@@ -25,6 +25,9 @@ use crate::markdown::append_markdown;
 use crate::motion::MotionMode;
 use crate::motion::ReducedMotionIndicator;
 use crate::motion::activity_indicator;
+use crate::patch_progress_animation::PatchCounterAnim;
+use crate::patch_progress_animation::PatchCounterKind;
+use crate::patch_progress_animation::update_counter_anim;
 use crate::render::line_utils::line_to_static;
 use crate::render::line_utils::prefix_lines;
 use crate::render::line_utils::push_owned_lines;
@@ -1260,6 +1263,345 @@ impl HistoryCell for PatchHistoryCell {
             &self.cwd,
             RAW_DIFF_SUMMARY_WIDTH,
         ))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StreamingPatchHistoryCell {
+    call_id: String,
+    changes: HashMap<PathBuf, FileChange>,
+    cwd: PathBuf,
+    start_time: Instant,
+    animations_enabled: bool,
+    added_anim: Option<PatchCounterAnim>,
+    removed_anim: Option<PatchCounterAnim>,
+}
+
+impl StreamingPatchHistoryCell {
+    pub(crate) fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    pub(crate) fn update(&mut self, changes: HashMap<PathBuf, FileChange>) {
+        let had_existing_changes = !self.changes.is_empty();
+        let current_stats = streaming_patch_stats_from_changes(&self.changes);
+        let next_stats = streaming_patch_stats_from_changes(&changes);
+        let now = Instant::now();
+        update_counter_anim(
+            &mut self.added_anim,
+            PatchCounterKind::Added,
+            current_stats.added,
+            next_stats.added,
+            had_existing_changes,
+            self.animations_enabled,
+            now,
+        );
+        update_counter_anim(
+            &mut self.removed_anim,
+            PatchCounterKind::Removed,
+            current_stats.removed,
+            next_stats.removed,
+            had_existing_changes,
+            self.animations_enabled,
+            now,
+        );
+        self.changes = changes;
+    }
+
+    fn render_lines(
+        &self,
+        bullet: Span<'static>,
+        include_counter_animation: bool,
+    ) -> Vec<Line<'static>> {
+        let mut paths: Vec<_> = self.changes.iter().collect();
+        paths.sort_by_key(|(path, _)| *path);
+
+        let file_count = paths.len();
+        let actual_stats = streaming_patch_stats(&paths);
+        let animated = include_counter_animation && self.animations_enabled;
+        let stats_render = patch_stats_render(
+            actual_stats,
+            if animated {
+                self.added_anim.as_ref()
+            } else {
+                None
+            },
+            if animated {
+                self.removed_anim.as_ref()
+            } else {
+                None
+            },
+            Instant::now(),
+        );
+        let mut lines = Vec::new();
+        let (mut header_spans, header_prefix_width) = if let [(path, change)] = paths.as_slice() {
+            let verb = match change {
+                FileChange::Add { .. } => "Creating",
+                FileChange::Delete { .. } => "Deleting",
+                FileChange::Update { .. } => "Editing",
+            };
+            let path_display = display_path_for(path, &self.cwd);
+            let prefix_width = span_width(&bullet)
+                + 1
+                + UnicodeWidthStr::width(verb)
+                + 1
+                + UnicodeWidthStr::width(path_display.as_str());
+            (
+                vec![
+                    bullet,
+                    " ".into(),
+                    verb.bold(),
+                    " ".into(),
+                    path_display.into(),
+                ],
+                prefix_width,
+            )
+        } else {
+            let noun = if file_count == 1 { "file" } else { "files" };
+            let file_label = format!(" {file_count} {noun}");
+            let prefix_width =
+                span_width(&bullet) + 1 + UnicodeWidthStr::width("Editing") + file_label.len();
+            (
+                vec![bullet, " ".into(), "Editing".bold(), file_label.into()],
+                prefix_width,
+            )
+        };
+
+        let counter_positions =
+            stats_render.push_counter_spans(&mut header_spans, header_prefix_width);
+
+        if let Some(line) =
+            stats_render.floating_line(PatchCounterKind::Added, counter_positions.added_end_col)
+        {
+            lines.push(line);
+        }
+        lines.push(Line::from(header_spans));
+        if let Some(line) =
+            stats_render.floating_line(PatchCounterKind::Removed, counter_positions.removed_end_col)
+        {
+            lines.push(line);
+        }
+
+        if file_count > 1 {
+            for (path, _) in paths {
+                lines.push(Line::from(vec![
+                    "  └ ".dim(),
+                    display_path_for(path, &self.cwd).into(),
+                ]));
+            }
+        }
+
+        lines
+    }
+
+    pub(crate) fn has_active_counter_animation(&self) -> bool {
+        if !self.animations_enabled {
+            return false;
+        }
+        let now = Instant::now();
+        counter_anim_active(&self.added_anim, now) || counter_anim_active(&self.removed_anim, now)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PatchLineStats {
+    added: usize,
+    removed: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CounterPositions {
+    added_end_col: Option<usize>,
+    removed_end_col: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct PatchStatsRender {
+    added: Option<CounterRender>,
+    removed: Option<CounterRender>,
+}
+
+#[derive(Clone, Debug)]
+struct CounterRender {
+    text: String,
+    style: Style,
+    slot_width: usize,
+    floating: Option<FloatingCounterRender>,
+}
+
+#[derive(Clone, Debug)]
+struct FloatingCounterRender {
+    text: String,
+    style: Style,
+}
+
+fn counter_anim_active(animation: &Option<PatchCounterAnim>, now: Instant) -> bool {
+    animation.as_ref().is_some_and(|anim| anim.is_active(now))
+}
+
+fn streaming_patch_stats_from_changes(changes: &HashMap<PathBuf, FileChange>) -> PatchLineStats {
+    let paths: Vec<_> = changes.iter().collect();
+    streaming_patch_stats(&paths)
+}
+
+fn streaming_patch_stats(paths: &[(&PathBuf, &FileChange)]) -> PatchLineStats {
+    let (added, removed) = paths.iter().fold((0, 0), |(added, removed), (_, change)| {
+        let (change_added, change_removed) = file_change_line_counts(change);
+        (added + change_added, removed + change_removed)
+    });
+    PatchLineStats { added, removed }
+}
+
+fn file_change_line_counts(change: &FileChange) -> (usize, usize) {
+    match change {
+        FileChange::Add { content } => (content.lines().count(), 0),
+        FileChange::Delete { content } => (0, content.lines().count()),
+        FileChange::Update { unified_diff, .. } => unified_diff
+            .lines()
+            .filter(|line| !line.starts_with("+++") && !line.starts_with("---"))
+            .fold((0, 0), |(added, removed), line| {
+                if line.starts_with('+') {
+                    (added + 1, removed)
+                } else if line.starts_with('-') {
+                    (added, removed + 1)
+                } else {
+                    (added, removed)
+                }
+            }),
+    }
+}
+
+fn patch_stats_render(
+    PatchLineStats { added, removed }: PatchLineStats,
+    added_anim: Option<&PatchCounterAnim>,
+    removed_anim: Option<&PatchCounterAnim>,
+    now: Instant,
+) -> PatchStatsRender {
+    PatchStatsRender {
+        added: counter_render(PatchCounterKind::Added, added, added_anim, now),
+        removed: counter_render(PatchCounterKind::Removed, removed, removed_anim, now),
+    }
+}
+
+fn counter_render(
+    kind: PatchCounterKind,
+    actual_value: usize,
+    animation: Option<&PatchCounterAnim>,
+    now: Instant,
+) -> Option<CounterRender> {
+    let active_animation = animation.filter(|anim| anim.kind() == kind && anim.is_active(now));
+    let value = active_animation.map_or(actual_value, |anim| anim.committed(now));
+    let floating = active_animation.and_then(|anim| {
+        let floating_value = anim.floating(now);
+        (floating_value > 0).then(|| FloatingCounterRender {
+            text: counter_text(kind, floating_value),
+            style: anim.floating_style(now),
+        })
+    });
+
+    if value == 0 && floating.is_none() {
+        return None;
+    }
+
+    Some(CounterRender {
+        text: counter_text(kind, value),
+        style: kind.normal_style(),
+        slot_width: counter_text_width(kind, value.max(actual_value)),
+        floating,
+    })
+}
+
+impl PatchStatsRender {
+    fn counter(&self, kind: PatchCounterKind) -> Option<&CounterRender> {
+        match kind {
+            PatchCounterKind::Added => self.added.as_ref(),
+            PatchCounterKind::Removed => self.removed.as_ref(),
+        }
+    }
+
+    fn push_counter_spans(
+        &self,
+        spans: &mut Vec<Span<'static>>,
+        prefix_width: usize,
+    ) -> CounterPositions {
+        let mut current_col = prefix_width;
+        let mut positions = CounterPositions {
+            added_end_col: None,
+            removed_end_col: None,
+        };
+        for kind in [PatchCounterKind::Added, PatchCounterKind::Removed] {
+            let Some(counter) = self.counter(kind) else {
+                continue;
+            };
+            spans.push(" ".into());
+            current_col += 1;
+
+            let text_width = UnicodeWidthStr::width(counter.text.as_str());
+            let padding = counter.slot_width.saturating_sub(text_width);
+            spans.push(Span::styled(
+                format!("{}{}", " ".repeat(padding), counter.text),
+                counter.style,
+            ));
+            current_col += counter.slot_width;
+
+            match kind {
+                PatchCounterKind::Added => positions.added_end_col = Some(current_col),
+                PatchCounterKind::Removed => positions.removed_end_col = Some(current_col),
+            }
+        }
+        positions
+    }
+
+    fn floating_line(
+        &self,
+        kind: PatchCounterKind,
+        end_col: Option<usize>,
+    ) -> Option<Line<'static>> {
+        let counter = self.counter(kind)?;
+        let floating = counter.floating.as_ref()?;
+        let end_col = end_col?;
+        let width = UnicodeWidthStr::width(floating.text.as_str());
+        let pad = end_col.saturating_sub(width);
+        Some(Line::from(vec![
+            Span::from(" ".repeat(pad)),
+            Span::styled(floating.text.clone(), floating.style),
+        ]))
+    }
+}
+
+fn counter_text(kind: PatchCounterKind, value: usize) -> String {
+    format!("{}{value}", kind.sigil())
+}
+
+fn counter_text_width(kind: PatchCounterKind, value: usize) -> usize {
+    UnicodeWidthStr::width(counter_text(kind, value).as_str())
+}
+
+fn span_width(span: &Span<'_>) -> usize {
+    UnicodeWidthStr::width(span.content.as_ref())
+}
+
+impl HistoryCell for StreamingPatchHistoryCell {
+    fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
+        let bullet = activity_indicator(
+            Some(self.start_time),
+            MotionMode::from_animations_enabled(self.animations_enabled),
+            ReducedMotionIndicator::StaticBullet,
+        )
+        .unwrap_or_else(|| "•".dim());
+
+        self.render_lines(bullet, /*include_counter_animation*/ true)
+    }
+
+    fn raw_lines(&self) -> Vec<Line<'static>> {
+        plain_lines(self.render_lines("•".into(), /*include_counter_animation*/ false))
+    }
+
+    fn transcript_animation_tick(&self) -> Option<u64> {
+        if !self.has_active_counter_animation() {
+            return None;
+        }
+        Some((self.start_time.elapsed().as_millis() / 50) as u64)
     }
 }
 
@@ -3140,6 +3482,23 @@ pub(crate) fn new_patch_event(
     PatchHistoryCell {
         changes,
         cwd: cwd.to_path_buf(),
+    }
+}
+
+pub(crate) fn new_active_patch_event(
+    call_id: String,
+    changes: HashMap<PathBuf, FileChange>,
+    cwd: &Path,
+    animations_enabled: bool,
+) -> StreamingPatchHistoryCell {
+    StreamingPatchHistoryCell {
+        call_id,
+        changes,
+        cwd: cwd.to_path_buf(),
+        start_time: Instant::now(),
+        animations_enabled,
+        added_anim: None,
+        removed_anim: None,
     }
 }
 

@@ -1471,7 +1471,6 @@ impl App {
             self.hydrate_collab_agent_metadata_for_notification(app_server, notification)
                 .await;
         }
-
         self.handle_thread_event_now(event);
         if self.backtrack_render_pending {
             tui.frame_requester().schedule_frame();
