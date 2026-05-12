@@ -1,5 +1,6 @@
 use super::*;
 use codex_app_server_protocol::PluginAvailability;
+use codex_app_server_protocol::PluginSharingEligibility;
 use pretty_assertions::assert_eq;
 
 pub(super) async fn test_config() -> Config {
@@ -1316,6 +1317,7 @@ pub(super) fn plugins_test_summary(
         id: id.to_string(),
         name: name.to_string(),
         share_context: None,
+        sharing_eligibility: PluginSharingEligibility::Disabled,
         source: PluginSource::Local {
             path: plugins_test_absolute_path(&format!("plugins/{name}")),
         },

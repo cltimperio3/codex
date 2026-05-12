@@ -12543,6 +12543,14 @@
         "title": "PluginShareUpdateTargetsResponse",
         "type": "object"
       },
+      "PluginSharingEligibility": {
+        "enum": [
+          "SHAREABLE",
+          "DISABLED",
+          "PERSONAL_MARKETPLACE_REQUIRED"
+        ],
+        "type": "string"
+      },
       "PluginSkillReadParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -12713,6 +12721,9 @@
             ],
             "description": "Remote sharing context associated with this plugin when available."
           },
+          "sharingEligibility": {
+            "$ref": "#/definitions/v2/PluginSharingEligibility"
+          },
           "source": {
             "$ref": "#/definitions/v2/PluginSource"
           }
@@ -12724,6 +12735,7 @@
           "installPolicy",
           "installed",
           "name",
+          "sharingEligibility",
           "source"
         ],
         "type": "object"

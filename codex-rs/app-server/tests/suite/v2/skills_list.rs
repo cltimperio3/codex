@@ -56,7 +56,7 @@ plugins = true
     )
 }
 
-fn write_remote_plugins_enabled_config_with_base_url(
+fn write_plugin_sharing_enabled_config_with_base_url(
     codex_home: &std::path::Path,
     base_url: &str,
 ) -> std::io::Result<()> {
@@ -67,7 +67,7 @@ fn write_remote_plugins_enabled_config_with_base_url(
 
 [features]
 plugins = true
-remote_plugin = true
+plugin_sharing = true
 "#,
         ),
     )
@@ -117,7 +117,7 @@ fn write_plugin_with_skill(
 fn write_cached_remote_plugin_with_skill(
     codex_home: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
-    let plugin_root = codex_home.join("plugins/cache/chatgpt-global/linear/local");
+    let plugin_root = codex_home.join("plugins/cache/shared-with-me/linear/local");
     std::fs::create_dir_all(plugin_root.join(".codex-plugin"))?;
     std::fs::write(
         plugin_root.join(".codex-plugin/plugin.json"),
@@ -135,13 +135,13 @@ fn write_cached_remote_plugin_with_skill(
 }
 
 #[tokio::test]
-async fn skills_list_loads_remote_installed_plugin_skills_from_cache() -> Result<()> {
+async fn skills_list_loads_remote_plugin_skills_with_plugin_sharing() -> Result<()> {
     let codex_home = TempDir::new()?;
     let cwd = TempDir::new()?;
     let server = MockServer::start().await;
     let expected_skill_path =
         std::fs::canonicalize(write_cached_remote_plugin_with_skill(codex_home.path())?)?;
-    write_remote_plugins_enabled_config_with_base_url(
+    write_plugin_sharing_enabled_config_with_base_url(
         codex_home.path(),
         &format!("{}/backend-api/", server.uri()),
     )?;
@@ -154,34 +154,20 @@ async fn skills_list_loads_remote_installed_plugin_skills_from_cache() -> Result
         AuthCredentialsStoreMode::File,
     )?;
 
-    let global_directory_body = r#"{
-  "plugins": [
-    {
-      "id": "plugins~Plugin_linear",
-      "name": "linear",
-      "scope": "GLOBAL",
-      "installation_policy": "AVAILABLE",
-      "authentication_policy": "ON_USE",
-      "release": {
-        "display_name": "Linear",
-        "description": "Track work in Linear",
-        "app_ids": [],
-        "interface": {},
-        "skills": []
-      }
-    }
-  ],
+    let empty_page_body = r#"{
+  "plugins": [],
   "pagination": {
     "limit": 50,
     "next_page_token": null
   }
 }"#;
-    let global_installed_body = r#"{
+    let workspace_installed_body = r#"{
   "plugins": [
     {
       "id": "plugins~Plugin_linear",
       "name": "linear",
-      "scope": "GLOBAL",
+      "scope": "WORKSPACE",
+      "discoverability": "PRIVATE",
       "installation_policy": "AVAILABLE",
       "authentication_policy": "ON_USE",
       "release": {
@@ -200,18 +186,7 @@ async fn skills_list_loads_remote_installed_plugin_skills_from_cache() -> Result
     "next_page_token": null
   }
 }"#;
-    let empty_page_body = r#"{
-  "plugins": [],
-  "pagination": {
-    "limit": 50,
-    "next_page_token": null
-  }
-}"#;
-
-    for (scope, body) in [
-        ("GLOBAL", global_directory_body),
-        ("WORKSPACE", empty_page_body),
-    ] {
+    for (scope, body) in [("GLOBAL", empty_page_body), ("WORKSPACE", empty_page_body)] {
         Mock::given(method("GET"))
             .and(path("/backend-api/ps/plugins/list"))
             .and(query_param("scope", scope))
@@ -247,8 +222,8 @@ async fn skills_list_loads_remote_installed_plugin_skills_from_cache() -> Result
     );
 
     for (scope, body) in [
-        ("GLOBAL", global_installed_body),
-        ("WORKSPACE", empty_page_body),
+        ("GLOBAL", empty_page_body),
+        ("WORKSPACE", workspace_installed_body),
     ] {
         Mock::given(method("GET"))
             .and(path("/backend-api/ps/plugins/installed"))

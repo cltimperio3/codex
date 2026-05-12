@@ -541,6 +541,7 @@ pub struct PluginSummary {
     pub name: String,
     /// Remote sharing context associated with this plugin when available.
     pub share_context: Option<PluginShareContext>,
+    pub sharing_eligibility: PluginSharingEligibility,
     pub source: PluginSource,
     pub installed: bool,
     pub enabled: bool,
@@ -552,6 +553,20 @@ pub struct PluginSummary {
     pub interface: Option<PluginInterface>,
     #[serde(default)]
     pub keywords: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[ts(export_to = "v2/")]
+pub enum PluginSharingEligibility {
+    #[serde(rename = "SHAREABLE")]
+    #[ts(rename = "SHAREABLE")]
+    Shareable,
+    #[serde(rename = "DISABLED")]
+    #[ts(rename = "DISABLED")]
+    Disabled,
+    #[serde(rename = "PERSONAL_MARKETPLACE_REQUIRED")]
+    #[ts(rename = "PERSONAL_MARKETPLACE_REQUIRED")]
+    PersonalMarketplaceRequired,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

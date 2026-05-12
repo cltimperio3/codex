@@ -267,20 +267,6 @@ impl RemotePluginScope {
         }
     }
 
-    fn marketplace_name(self) -> &'static str {
-        match self {
-            Self::Global => REMOTE_GLOBAL_MARKETPLACE_NAME,
-            Self::Workspace => REMOTE_WORKSPACE_MARKETPLACE_NAME,
-        }
-    }
-
-    fn marketplace_display_name(self) -> &'static str {
-        match self {
-            Self::Global => REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME,
-            Self::Workspace => REMOTE_WORKSPACE_MARKETPLACE_DISPLAY_NAME,
-        }
-    }
-
     fn from_marketplace_name(name: &str) -> Option<Self> {
         match name {
             REMOTE_GLOBAL_MARKETPLACE_NAME => Some(Self::Global),
@@ -290,6 +276,69 @@ impl RemotePluginScope {
             _ => None,
         }
     }
+}
+
+fn workspace_discoverability(
+    plugin: &RemotePluginDirectoryItem,
+) -> Result<RemotePluginShareDiscoverability, RemotePluginCatalogError> {
+    plugin.discoverability.ok_or_else(|| {
+        RemotePluginCatalogError::UnexpectedResponse(format!(
+            "workspace plugin `{}` did not include discoverability",
+            plugin.id
+        ))
+    })
+}
+
+fn workspace_marketplace_name(discoverability: RemotePluginShareDiscoverability) -> &'static str {
+    match discoverability {
+        RemotePluginShareDiscoverability::Listed => REMOTE_WORKSPACE_MARKETPLACE_NAME,
+        RemotePluginShareDiscoverability::Unlisted | RemotePluginShareDiscoverability::Private => {
+            REMOTE_SHARED_WITH_ME_MARKETPLACE_NAME
+        }
+    }
+}
+
+fn workspace_marketplace_display_name(
+    discoverability: RemotePluginShareDiscoverability,
+) -> &'static str {
+    match discoverability {
+        RemotePluginShareDiscoverability::Listed => REMOTE_WORKSPACE_MARKETPLACE_DISPLAY_NAME,
+        RemotePluginShareDiscoverability::Unlisted | RemotePluginShareDiscoverability::Private => {
+            REMOTE_SHARED_WITH_ME_MARKETPLACE_DISPLAY_NAME
+        }
+    }
+}
+
+fn remote_plugin_marketplace_name(
+    plugin: &RemotePluginDirectoryItem,
+) -> Result<&'static str, RemotePluginCatalogError> {
+    match plugin.scope {
+        RemotePluginScope::Global => Ok(REMOTE_GLOBAL_MARKETPLACE_NAME),
+        RemotePluginScope::Workspace => Ok(workspace_marketplace_name(workspace_discoverability(
+            plugin,
+        )?)),
+    }
+}
+
+fn remote_plugin_marketplace_display_name(
+    plugin: &RemotePluginDirectoryItem,
+) -> Result<&'static str, RemotePluginCatalogError> {
+    match plugin.scope {
+        RemotePluginScope::Global => Ok(REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME),
+        RemotePluginScope::Workspace => Ok(workspace_marketplace_display_name(
+            workspace_discoverability(plugin)?,
+        )),
+    }
+}
+
+fn workspace_plugin_matches_marketplace(
+    plugin: &RemotePluginDirectoryItem,
+    marketplace_name: &str,
+) -> Result<bool, RemotePluginCatalogError> {
+    if plugin.scope != RemotePluginScope::Workspace {
+        return Ok(false);
+    }
+    Ok(workspace_marketplace_name(workspace_discoverability(plugin)?) == marketplace_name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -442,8 +491,8 @@ pub async fn fetch_remote_marketplaces(
                     fetch_installed_plugins_for_scope(config, auth, scope),
                 )?;
                 build_remote_marketplace(
-                    scope.marketplace_name(),
-                    scope.marketplace_display_name(),
+                    REMOTE_GLOBAL_MARKETPLACE_NAME,
+                    REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME,
                     directory_plugins,
                     installed_plugins,
                     /*include_installed_only*/ true,
@@ -451,23 +500,51 @@ pub async fn fetch_remote_marketplaces(
             }
             RemoteMarketplaceSource::WorkspaceDirectory => {
                 let scope = RemotePluginScope::Workspace;
-                let directory_plugins =
-                    fetch_directory_plugins_for_scope(config, auth, scope).await?;
+                let directory_plugins = fetch_directory_plugins_for_scope(config, auth, scope)
+                    .await?
+                    .into_iter()
+                    .filter_map(|plugin| {
+                        match workspace_plugin_matches_marketplace(
+                            &plugin,
+                            REMOTE_WORKSPACE_MARKETPLACE_NAME,
+                        ) {
+                            Ok(true) => Some(Ok(plugin)),
+                            Ok(false) => None,
+                            Err(err) => Some(Err(err)),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 build_remote_marketplace(
-                    scope.marketplace_name(),
-                    scope.marketplace_display_name(),
+                    REMOTE_WORKSPACE_MARKETPLACE_NAME,
+                    REMOTE_WORKSPACE_MARKETPLACE_DISPLAY_NAME,
                     directory_plugins,
                     workspace_installed_plugins.clone().unwrap_or_default(),
                     /*include_installed_only*/ false,
                 )?
             }
-            RemoteMarketplaceSource::SharedWithMe => build_remote_marketplace(
-                REMOTE_SHARED_WITH_ME_MARKETPLACE_NAME,
-                REMOTE_SHARED_WITH_ME_MARKETPLACE_DISPLAY_NAME,
-                fetch_shared_workspace_plugins(config, auth).await?,
-                workspace_installed_plugins.clone().unwrap_or_default(),
-                /*include_installed_only*/ false,
-            )?,
+            RemoteMarketplaceSource::SharedWithMe => {
+                let directory_plugins = fetch_shared_workspace_plugins(config, auth)
+                    .await?
+                    .into_iter()
+                    .filter_map(|plugin| {
+                        match workspace_plugin_matches_marketplace(
+                            &plugin,
+                            REMOTE_SHARED_WITH_ME_MARKETPLACE_NAME,
+                        ) {
+                            Ok(true) => Some(Ok(plugin)),
+                            Ok(false) => None,
+                            Err(err) => Some(Err(err)),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                build_remote_marketplace(
+                    REMOTE_SHARED_WITH_ME_MARKETPLACE_NAME,
+                    REMOTE_SHARED_WITH_ME_MARKETPLACE_DISPLAY_NAME,
+                    directory_plugins,
+                    workspace_installed_plugins.clone().unwrap_or_default(),
+                    /*include_installed_only*/ false,
+                )?
+            }
         };
         if let Some(marketplace) = marketplace {
             marketplaces.push(marketplace);
@@ -490,8 +567,23 @@ fn build_remote_marketplace(
         .collect::<BTreeMap<_, _>>();
     let installed_plugins = installed_plugins
         .into_iter()
-        .map(|plugin| (plugin.plugin.id.clone(), plugin))
-        .collect::<BTreeMap<_, _>>();
+        .filter_map(|plugin| match plugin.plugin.scope {
+            RemotePluginScope::Global => {
+                if name == REMOTE_GLOBAL_MARKETPLACE_NAME {
+                    Some(Ok((plugin.plugin.id.clone(), plugin)))
+                } else {
+                    None
+                }
+            }
+            RemotePluginScope::Workspace => {
+                match workspace_plugin_matches_marketplace(&plugin.plugin, name) {
+                    Ok(true) => Some(Ok((plugin.plugin.id.clone(), plugin))),
+                    Ok(false) => None,
+                    Err(err) => Some(Err(err)),
+                }
+            }
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
     let plugin_ids = directory_plugins
         .keys()
         .chain(
@@ -550,12 +642,9 @@ pub async fn fetch_remote_installed_plugins(
     let (global, workspace) = tokio::try_join!(global, workspace)?;
     let mut installed_plugins = [global, workspace]
         .into_iter()
-        .flat_map(|(scope, plugins)| {
-            plugins
-                .into_iter()
-                .map(move |plugin| remote_installed_plugin_to_info(scope, &plugin))
-        })
-        .collect::<Vec<_>>();
+        .flat_map(|(_scope, plugins)| plugins)
+        .map(|plugin| remote_installed_plugin_to_info(&plugin))
+        .collect::<Result<Vec<_>, _>>()?;
     installed_plugins.sort_by(|left, right| {
         left.marketplace_name
             .cmp(&right.marketplace_name)
@@ -655,12 +744,22 @@ async fn fetch_remote_plugin_detail_with_download_url_option(
     let auth = ensure_chatgpt_auth(auth)?;
     let plugin = fetch_plugin_detail(config, auth, plugin_id, include_download_urls).await?;
     let scope = plugin.scope;
-    let marketplace_name = scope.marketplace_name().to_string();
+    let marketplace_name = remote_plugin_marketplace_name(&plugin)?.to_string();
+    let marketplace_display_name = remote_plugin_marketplace_display_name(&plugin)?.to_string();
     // Remote plugin IDs uniquely identify remote plugins, so the caller-provided
     // marketplace name is not validated here. The backend detail response is the
     // source of truth for the plugin's actual scope/marketplace.
 
-    build_remote_plugin_detail(config, auth, scope, marketplace_name, plugin_id, plugin).await
+    build_remote_plugin_detail(
+        config,
+        auth,
+        scope,
+        marketplace_name,
+        marketplace_display_name,
+        plugin_id,
+        plugin,
+    )
+    .await
 }
 
 async fn build_remote_plugin_detail(
@@ -668,6 +767,7 @@ async fn build_remote_plugin_detail(
     auth: &CodexAuth,
     scope: RemotePluginScope,
     marketplace_name: String,
+    marketplace_display_name: String,
     plugin_id: &str,
     plugin: RemotePluginDirectoryItem,
 ) -> Result<RemotePluginDetail, RemotePluginCatalogError> {
@@ -703,7 +803,7 @@ async fn build_remote_plugin_detail(
 
     Ok(RemotePluginDetail {
         marketplace_name,
-        marketplace_display_name: scope.marketplace_display_name().to_string(),
+        marketplace_display_name,
         summary: build_remote_plugin_summary(&plugin, installed_plugin.as_ref())?,
         description: non_empty_string(Some(&plugin.release.description)),
         release_version: plugin.release.version,
@@ -756,7 +856,7 @@ pub async fn uninstall_remote_plugin(
         config, auth, plugin_id, /*include_download_urls*/ false,
     )
     .await?;
-    let marketplace_name = plugin.scope.marketplace_name().to_string();
+    let marketplace_name = remote_plugin_marketplace_name(&plugin)?.to_string();
     let plugin_name = plugin.name;
 
     let base_url = config.chatgpt_base_url.trim_end_matches('/');
@@ -861,12 +961,7 @@ fn remote_plugin_share_context(
     match plugin.scope {
         RemotePluginScope::Global => Ok(None),
         RemotePluginScope::Workspace => {
-            let discoverability = plugin.discoverability.ok_or_else(|| {
-                RemotePluginCatalogError::UnexpectedResponse(format!(
-                    "workspace plugin `{}` did not include discoverability",
-                    plugin.id
-                ))
-            })?;
+            let discoverability = workspace_discoverability(plugin)?;
             Ok(Some(RemotePluginShareContext {
                 remote_plugin_id: plugin.id.clone(),
                 discoverability,
@@ -890,19 +985,18 @@ fn remote_plugin_share_context(
 }
 
 fn remote_installed_plugin_to_info(
-    scope: RemotePluginScope,
     installed_plugin: &RemotePluginInstalledItem,
-) -> RemoteInstalledPlugin {
+) -> Result<RemoteInstalledPlugin, RemotePluginCatalogError> {
     let plugin = &installed_plugin.plugin;
     // Remote per-skill disabled state (`disabled_skill_names`) is intentionally
     // not projected into skills/list yet; local skills.config remains the
     // supported source for skill enablement.
-    RemoteInstalledPlugin {
-        marketplace_name: scope.marketplace_name().to_string(),
+    Ok(RemoteInstalledPlugin {
+        marketplace_name: remote_plugin_marketplace_name(plugin)?.to_string(),
         id: plugin.id.clone(),
         name: plugin.name.clone(),
         enabled: installed_plugin.enabled,
-    }
+    })
 }
 
 fn remote_plugin_interface_to_info(plugin: &RemotePluginDirectoryItem) -> Option<PluginInterface> {
@@ -1201,4 +1295,44 @@ async fn send_and_decode<T: for<'de> Deserialize<'de>>(
         url: url.to_string(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn workspace_marketplace_uses_directory_only_for_listed_plugins() {
+        assert_eq!(
+            [
+                (
+                    workspace_marketplace_name(RemotePluginShareDiscoverability::Listed),
+                    workspace_marketplace_display_name(RemotePluginShareDiscoverability::Listed),
+                ),
+                (
+                    workspace_marketplace_name(RemotePluginShareDiscoverability::Unlisted),
+                    workspace_marketplace_display_name(RemotePluginShareDiscoverability::Unlisted),
+                ),
+                (
+                    workspace_marketplace_name(RemotePluginShareDiscoverability::Private),
+                    workspace_marketplace_display_name(RemotePluginShareDiscoverability::Private),
+                ),
+            ],
+            [
+                (
+                    REMOTE_WORKSPACE_MARKETPLACE_NAME,
+                    REMOTE_WORKSPACE_MARKETPLACE_DISPLAY_NAME,
+                ),
+                (
+                    REMOTE_SHARED_WITH_ME_MARKETPLACE_NAME,
+                    REMOTE_SHARED_WITH_ME_MARKETPLACE_DISPLAY_NAME,
+                ),
+                (
+                    REMOTE_SHARED_WITH_ME_MARKETPLACE_NAME,
+                    REMOTE_SHARED_WITH_ME_MARKETPLACE_DISPLAY_NAME,
+                ),
+            ]
+        );
+    }
 }

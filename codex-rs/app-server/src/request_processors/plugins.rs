@@ -121,6 +121,29 @@ fn share_context_for_source(
     }
 }
 
+fn personal_marketplace_path() -> Option<AbsolutePathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    codex_core_plugins::marketplace::find_marketplace_manifest_path(&PathBuf::from(home))
+}
+
+fn sharing_eligibility_for_local_plugin(
+    plugin_sharing_enabled: bool,
+    marketplace_path: &AbsolutePathBuf,
+    source: &MarketplacePluginSource,
+    personal_marketplace_path: Option<&AbsolutePathBuf>,
+) -> PluginSharingEligibility {
+    if !plugin_sharing_enabled {
+        return PluginSharingEligibility::Disabled;
+    }
+    if matches!(source, MarketplacePluginSource::Local { .. })
+        && personal_marketplace_path.is_some_and(|path| path == marketplace_path)
+    {
+        PluginSharingEligibility::Shareable
+    } else {
+        PluginSharingEligibility::PersonalMarketplaceRequired
+    }
+}
+
 fn remote_plugin_share_discoverability(
     discoverability: PluginShareDiscoverability,
 ) -> codex_core_plugins::remote::RemotePluginShareDiscoverability {
@@ -439,6 +462,7 @@ impl PluginRequestProcessor {
         {
             return Ok(empty_response());
         }
+        let plugin_sharing_enabled = config.features.enabled(Feature::PluginSharing);
         let plugins_input = config.plugins_config_input();
         let (mut data, marketplace_load_errors) = if include_local {
             plugins_manager.maybe_start_plugin_list_background_tasks_for_config(
@@ -451,6 +475,7 @@ impl PluginRequestProcessor {
             let config_for_marketplace_listing = plugins_input.clone();
             let plugins_manager_for_marketplace_listing = plugins_manager.clone();
             let shared_plugin_ids_by_local_path = load_shared_plugin_ids_by_local_path(&config)?;
+            let personal_marketplace_path_for_listing = personal_marketplace_path();
             match tokio::task::spawn_blocking(move || {
                 let outcome = plugins_manager_for_marketplace_listing
                     .list_marketplaces_for_config(&config_for_marketplace_listing, &roots)?;
@@ -466,7 +491,7 @@ impl PluginRequestProcessor {
                         .into_iter()
                         .map(|marketplace| PluginMarketplaceEntry {
                             name: marketplace.name,
-                            path: Some(marketplace.path),
+                            path: Some(marketplace.path.clone()),
                             interface: marketplace.interface.map(|interface| {
                                 MarketplaceInterface {
                                     display_name: interface.display_name,
@@ -480,12 +505,19 @@ impl PluginRequestProcessor {
                                         &plugin.source,
                                         &shared_plugin_ids_by_local_path,
                                     );
+                                    let sharing_eligibility = sharing_eligibility_for_local_plugin(
+                                        plugin_sharing_enabled,
+                                        &marketplace.path,
+                                        &plugin.source,
+                                        personal_marketplace_path_for_listing.as_ref(),
+                                    );
                                     PluginSummary {
                                         id: plugin.id,
                                         installed: plugin.installed,
                                         enabled: plugin.enabled,
                                         name: plugin.name,
                                         share_context,
+                                        sharing_eligibility,
                                         source: marketplace_plugin_source_to_info(plugin.source),
                                         install_policy: plugin.policy.installation.into(),
                                         auth_policy: plugin.policy.authentication.into(),
@@ -532,7 +564,9 @@ impl PluginRequestProcessor {
         if marketplace_kinds.contains(&PluginListMarketplaceKind::WorkspaceDirectory) {
             remote_sources.push(RemoteMarketplaceSource::WorkspaceDirectory);
         }
-        if marketplace_kinds.contains(&PluginListMarketplaceKind::SharedWithMe) {
+        if plugin_sharing_enabled
+            && marketplace_kinds.contains(&PluginListMarketplaceKind::SharedWithMe)
+        {
             remote_sources.push(RemoteMarketplaceSource::SharedWithMe);
         }
         if !remote_sources.is_empty() {
@@ -547,10 +581,9 @@ impl PluginRequestProcessor {
             .await
             {
                 Ok(remote_marketplaces) => {
-                    for remote_marketplace in remote_marketplaces
-                        .into_iter()
-                        .map(remote_marketplace_to_info)
-                    {
+                    for remote_marketplace in remote_marketplaces.into_iter().map(|marketplace| {
+                        remote_marketplace_to_info(marketplace, plugin_sharing_enabled)
+                    }) {
                         if let Some(existing) = data
                             .iter_mut()
                             .find(|marketplace| marketplace.name == remote_marketplace.name)
@@ -647,7 +680,7 @@ impl PluginRequestProcessor {
             Ok(marketplace_path) => {
                 let request = PluginReadRequest {
                     plugin_name,
-                    marketplace_path,
+                    marketplace_path: marketplace_path.clone(),
                 };
                 let outcome = plugins_manager
                     .read_plugin_for_config(&plugins_input, &request)
@@ -718,6 +751,13 @@ impl PluginRequestProcessor {
                     })
                     .cloned()
                     .collect::<Vec<_>>();
+                let personal_marketplace_path = personal_marketplace_path();
+                let sharing_eligibility = sharing_eligibility_for_local_plugin(
+                    config.features.enabled(Feature::PluginSharing),
+                    &marketplace_path,
+                    &outcome.plugin.source,
+                    personal_marketplace_path.as_ref(),
+                );
                 PluginDetail {
                     marketplace_name: outcome.marketplace_name,
                     marketplace_path: outcome.marketplace_path,
@@ -725,6 +765,7 @@ impl PluginRequestProcessor {
                         id: outcome.plugin.id,
                         name: outcome.plugin.name,
                         share_context,
+                        sharing_eligibility,
                         source: marketplace_plugin_source_to_info(outcome.plugin.source),
                         installed: outcome.plugin.installed,
                         enabled: outcome.plugin.enabled,
@@ -782,7 +823,11 @@ impl PluginRequestProcessor {
                 let environment_manager = self.thread_manager.environment_manager();
                 let app_summaries =
                     load_plugin_app_summaries(&config, &plugin_apps, &environment_manager).await;
-                remote_plugin_detail_to_info(remote_detail, app_summaries)
+                remote_plugin_detail_to_info(
+                    remote_detail,
+                    app_summaries,
+                    config.features.enabled(Feature::PluginSharing),
+                )
             }
         };
 
@@ -838,6 +883,9 @@ impl PluginRequestProcessor {
         params: PluginShareSaveParams,
     ) -> Result<PluginShareSaveResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
+        if !config.features.enabled(Feature::PluginSharing) {
+            return Err(invalid_request("plugin sharing is not enabled"));
+        }
         let PluginShareSaveParams {
             plugin_path,
             remote_plugin_id,
@@ -949,7 +997,10 @@ impl PluginRequestProcessor {
                 summary,
                 local_plugin_path,
             } = summary;
-            let plugin = remote_plugin_summary_to_info(summary);
+            let plugin = remote_plugin_summary_to_info(
+                summary,
+                config.features.enabled(Feature::PluginSharing),
+            );
             PluginShareListItem {
                 plugin,
                 local_plugin_path,
@@ -1569,7 +1620,10 @@ fn plugin_apps_needing_auth(
         .collect()
 }
 
-fn remote_marketplace_to_info(marketplace: RemoteMarketplace) -> PluginMarketplaceEntry {
+fn remote_marketplace_to_info(
+    marketplace: RemoteMarketplace,
+    plugin_sharing_enabled: bool,
+) -> PluginMarketplaceEntry {
     PluginMarketplaceEntry {
         name: marketplace.name,
         path: None,
@@ -1579,18 +1633,26 @@ fn remote_marketplace_to_info(marketplace: RemoteMarketplace) -> PluginMarketpla
         plugins: marketplace
             .plugins
             .into_iter()
-            .map(remote_plugin_summary_to_info)
+            .map(|summary| remote_plugin_summary_to_info(summary, plugin_sharing_enabled))
             .collect(),
     }
 }
 
-fn remote_plugin_summary_to_info(summary: RemoteCatalogPluginSummary) -> PluginSummary {
+fn remote_plugin_summary_to_info(
+    summary: RemoteCatalogPluginSummary,
+    plugin_sharing_enabled: bool,
+) -> PluginSummary {
     PluginSummary {
         id: summary.id,
         name: summary.name,
         share_context: summary
             .share_context
             .map(remote_plugin_share_context_to_info),
+        sharing_eligibility: if plugin_sharing_enabled {
+            PluginSharingEligibility::PersonalMarketplaceRequired
+        } else {
+            PluginSharingEligibility::Disabled
+        },
         source: PluginSource::Remote,
         installed: summary.installed,
         enabled: summary.enabled,
@@ -1641,11 +1703,12 @@ fn remote_plugin_share_discoverability_to_info(
 fn remote_plugin_detail_to_info(
     detail: RemoteCatalogPluginDetail,
     apps: Vec<AppSummary>,
+    plugin_sharing_enabled: bool,
 ) -> PluginDetail {
     PluginDetail {
         marketplace_name: detail.marketplace_name,
         marketplace_path: None,
-        summary: remote_plugin_summary_to_info(detail.summary),
+        summary: remote_plugin_summary_to_info(detail.summary, plugin_sharing_enabled),
         description: detail.description,
         skills: detail
             .skills

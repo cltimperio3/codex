@@ -28,6 +28,7 @@ use codex_app_server_protocol::PluginShareDiscoverability;
 use codex_app_server_protocol::PluginSharePrincipal;
 use codex_app_server_protocol::PluginSharePrincipalRole;
 use codex_app_server_protocol::PluginSharePrincipalType;
+use codex_app_server_protocol::PluginSharingEligibility;
 use codex_app_server_protocol::PluginSkillReadParams;
 use codex_app_server_protocol::PluginSkillReadResponse;
 use codex_app_server_protocol::PluginSource;
@@ -223,7 +224,7 @@ plugins = true
 async fn plugin_read_returns_share_context_for_shared_remote_plugin() -> Result<()> {
     let codex_home = TempDir::new()?;
     let server = MockServer::start().await;
-    write_remote_plugin_catalog_config(
+    write_plugin_sharing_catalog_config(
         codex_home.path(),
         &format!("{}/backend-api/", server.uri()),
     )?;
@@ -313,6 +314,11 @@ async fn plugin_read_returns_share_context_for_shared_remote_plugin() -> Result<
     .await??;
     let response: PluginReadResponse = to_response(response)?;
 
+    assert_eq!(response.plugin.marketplace_name, "shared-with-me");
+    assert_eq!(
+        response.plugin.summary.sharing_eligibility,
+        PluginSharingEligibility::PersonalMarketplaceRequired
+    );
     let share_context = response
         .plugin
         .summary
@@ -769,7 +775,7 @@ async fn plugin_read_returns_share_context_for_shared_local_plugin() -> Result<(
     let codex_home = TempDir::new()?;
     let repo_root = TempDir::new()?;
     let server = MockServer::start().await;
-    write_remote_plugin_catalog_config(
+    write_plugin_sharing_catalog_config(
         codex_home.path(),
         &format!("{}/backend-api/", server.uri()),
     )?;
@@ -856,6 +862,10 @@ async fn plugin_read_returns_share_context_for_shared_local_plugin() -> Result<(
     .await??;
     let response: PluginReadResponse = to_response(response)?;
 
+    assert_eq!(
+        response.plugin.summary.sharing_eligibility,
+        PluginSharingEligibility::PersonalMarketplaceRequired
+    );
     let share_context = response
         .plugin
         .summary
@@ -1789,6 +1799,24 @@ chatgpt_base_url = "{base_url}"
 [features]
 plugins = true
 remote_plugin = true
+"#
+        ),
+    )
+}
+
+fn write_plugin_sharing_catalog_config(
+    codex_home: &std::path::Path,
+    base_url: &str,
+) -> std::io::Result<()> {
+    std::fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            r#"
+chatgpt_base_url = "{base_url}"
+
+[features]
+plugins = true
+plugin_sharing = true
 "#
         ),
     )

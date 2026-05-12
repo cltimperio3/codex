@@ -14,6 +14,7 @@ use codex_app_server_protocol::PluginListParams;
 use codex_app_server_protocol::PluginListResponse;
 use codex_app_server_protocol::PluginMarketplaceEntry;
 use codex_app_server_protocol::PluginShareDiscoverability;
+use codex_app_server_protocol::PluginSharingEligibility;
 use codex_app_server_protocol::PluginSource;
 use codex_app_server_protocol::PluginSummary;
 use codex_app_server_protocol::RequestId;
@@ -62,6 +63,23 @@ fn write_plugins_enabled_config_with_base_url(
 
 [features]
 plugins = true
+"#,
+        ),
+    )
+}
+
+fn write_plugin_sharing_enabled_config_with_base_url(
+    codex_home: &std::path::Path,
+    base_url: &str,
+) -> std::io::Result<()> {
+    std::fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            r#"chatgpt_base_url = "{base_url}"
+
+[features]
+plugins = true
+plugin_sharing = true
 "#,
         ),
     )
@@ -242,6 +260,7 @@ async fn plugin_list_keeps_valid_marketplaces_when_another_marketplace_fails_to_
                 id: "valid-plugin@valid-marketplace".to_string(),
                 name: "valid-plugin".to_string(),
                 share_context: None,
+                sharing_eligibility: PluginSharingEligibility::Disabled,
                 source: PluginSource::Local {
                     path: valid_plugin_path,
                 },
@@ -531,6 +550,7 @@ async fn plugin_list_uses_alternate_discoverable_manifest_and_keeps_undiscoverab
                     id: "valid-plugin@alternate-marketplace".to_string(),
                     name: "valid-plugin".to_string(),
                     share_context: None,
+                    sharing_eligibility: PluginSharingEligibility::Disabled,
                     source: PluginSource::Local {
                         path: valid_plugin_path,
                     },
@@ -564,6 +584,7 @@ async fn plugin_list_uses_alternate_discoverable_manifest_and_keeps_undiscoverab
                     id: "missing-plugin@alternate-marketplace".to_string(),
                     name: "missing-plugin".to_string(),
                     share_context: None,
+                    sharing_eligibility: PluginSharingEligibility::Disabled,
                     source: PluginSource::Local {
                         path: AbsolutePathBuf::try_from(
                             repo_root.path().join("plugins/missing-plugin"),
@@ -588,7 +609,13 @@ async fn plugin_list_uses_alternate_discoverable_manifest_and_keeps_undiscoverab
 async fn plugin_list_accepts_omitted_cwds() -> Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::create_dir_all(codex_home.path().join(".agents/plugins"))?;
-    write_plugins_enabled_config(codex_home.path())?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        r#"[features]
+plugins = true
+plugin_sharing = true
+"#,
+    )?;
     std::fs::write(
         codex_home.path().join(".agents/plugins/marketplace.json"),
         r#"{
@@ -627,7 +654,17 @@ async fn plugin_list_accepts_omitted_cwds() -> Result<()> {
         mcp.read_stream_until_response_message(RequestId::Integer(request_id)),
     )
     .await??;
-    let _: PluginListResponse = to_response(response)?;
+    let response: PluginListResponse = to_response(response)?;
+    let plugin = response
+        .marketplaces
+        .iter()
+        .flat_map(|marketplace| marketplace.plugins.iter())
+        .find(|plugin| plugin.name == "home-plugin")
+        .expect("expected home-plugin entry");
+    assert_eq!(
+        plugin.sharing_eligibility,
+        PluginSharingEligibility::Shareable
+    );
     Ok(())
 }
 
@@ -639,7 +676,13 @@ async fn plugin_list_returns_share_context_for_shared_local_plugin() -> Result<(
     std::fs::create_dir_all(repo_root.path().join(".git"))?;
     std::fs::create_dir_all(repo_root.path().join(".agents/plugins"))?;
     std::fs::create_dir_all(plugin_root.join(".codex-plugin"))?;
-    write_plugins_enabled_config(codex_home.path())?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        r#"[features]
+plugins = true
+plugin_sharing = true
+"#,
+    )?;
     std::fs::write(
         repo_root.path().join(".agents/plugins/marketplace.json"),
         r#"{
@@ -692,6 +735,10 @@ async fn plugin_list_returns_share_context_for_shared_local_plugin() -> Result<(
         .share_context
         .as_ref()
         .expect("expected share context");
+    assert_eq!(
+        plugin.sharing_eligibility,
+        PluginSharingEligibility::PersonalMarketplaceRequired
+    );
     assert_eq!(share_context.remote_plugin_id, "plugins_123");
     assert_eq!(share_context.discoverability, None);
     assert_eq!(share_context.share_url, None);
@@ -1725,12 +1772,14 @@ async fn plugin_list_fetches_workspace_directory_kind_without_remote_plugin_flag
         "plugins~Plugin_11111111111111111111111111111111",
         "workspace-linear",
         "Workspace Linear",
+        "LISTED",
         /*enabled*/ None,
     );
     let workspace_installed_body = workspace_remote_plugin_page_body(
         "plugins~Plugin_11111111111111111111111111111111",
         "workspace-linear",
         "Workspace Linear",
+        "LISTED",
         /*enabled*/ Some(false),
     );
     mount_remote_plugin_list(&server, "WORKSPACE", &workspace_plugin_body).await;
@@ -1782,10 +1831,50 @@ async fn plugin_list_fetches_workspace_directory_kind_without_remote_plugin_flag
 }
 
 #[tokio::test]
-async fn plugin_list_fetches_shared_with_me_kind() -> Result<()> {
+async fn plugin_list_shared_with_me_kind_returns_empty_without_plugin_sharing_flag() -> Result<()> {
     let codex_home = TempDir::new()?;
     let server = MockServer::start().await;
     write_plugins_enabled_config_with_base_url(
+        codex_home.path(),
+        &format!("{}/backend-api/", server.uri()),
+    )?;
+
+    let mut mcp = McpProcess::new(codex_home.path()).await?;
+    timeout(DEFAULT_TIMEOUT, mcp.initialize()).await??;
+
+    let request_id = mcp
+        .send_plugin_list_request(PluginListParams {
+            cwds: None,
+            marketplace_kinds: Some(vec![PluginListMarketplaceKind::SharedWithMe]),
+        })
+        .await?;
+
+    let response: JSONRPCResponse = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    let response: PluginListResponse = to_response(response)?;
+
+    assert_eq!(response.marketplaces, Vec::new());
+    assert_eq!(response.marketplace_load_errors, Vec::new());
+    assert_eq!(response.featured_plugin_ids, Vec::<String>::new());
+    assert!(
+        !server
+            .received_requests()
+            .await
+            .expect("wiremock should record requests")
+            .iter()
+            .any(|request| request.url.path() == "/backend-api/ps/plugins/workspace/shared")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugin_list_fetches_shared_with_me_kind() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let server = MockServer::start().await;
+    write_plugin_sharing_enabled_config_with_base_url(
         codex_home.path(),
         &format!("{}/backend-api/", server.uri()),
     )?;
@@ -1803,6 +1892,7 @@ async fn plugin_list_fetches_shared_with_me_kind() -> Result<()> {
             "plugins~Plugin_22222222222222222222222222222222",
             "shared-linear",
             "Shared Linear",
+            "PRIVATE",
             /*enabled*/ None,
         ))?;
     shared_plugin_body["plugins"][0]["share_principals"] = serde_json::Value::Null;
@@ -1811,6 +1901,7 @@ async fn plugin_list_fetches_shared_with_me_kind() -> Result<()> {
         "plugins~Plugin_22222222222222222222222222222222",
         "shared-linear",
         "Shared Linear",
+        "PRIVATE",
         /*enabled*/ Some(true),
     );
     mount_shared_workspace_plugins(&server, &shared_plugin_body).await;
@@ -1845,6 +1936,10 @@ async fn plugin_list_fetches_shared_with_me_kind() -> Result<()> {
     );
     assert_eq!(marketplace.plugins.len(), 1);
     assert_eq!(marketplace.plugins[0].name, "shared-linear");
+    assert_eq!(
+        marketplace.plugins[0].sharing_eligibility,
+        PluginSharingEligibility::PersonalMarketplaceRequired
+    );
     assert_eq!(marketplace.plugins[0].installed, true);
     assert_eq!(marketplace.plugins[0].enabled, true);
     let share_context = marketplace.plugins[0]
@@ -2381,6 +2476,7 @@ fn workspace_remote_plugin_page_body(
     remote_plugin_id: &str,
     plugin_name: &str,
     display_name: &str,
+    discoverability: &str,
     enabled: Option<bool>,
 ) -> String {
     let enabled_field = enabled
@@ -2393,7 +2489,7 @@ fn workspace_remote_plugin_page_body(
       "id": "{remote_plugin_id}",
       "name": "{plugin_name}",
       "scope": "WORKSPACE",
-      "discoverability": "PRIVATE",
+      "discoverability": "{discoverability}",
       "creator_account_user_id": "user-gavin__account-123",
       "share_url": "https://chatgpt.example/plugins/share/share-key-1",
       "installation_policy": "AVAILABLE",

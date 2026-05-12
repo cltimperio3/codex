@@ -327,6 +327,14 @@
       ],
       "type": "string"
     },
+    "PluginSharingEligibility": {
+      "enum": [
+        "SHAREABLE",
+        "DISABLED",
+        "PERSONAL_MARKETPLACE_REQUIRED"
+      ],
+      "type": "string"
+    },
     "PluginSource": {
       "oneOf": [
         {
@@ -463,6 +471,9 @@
           ],
           "description": "Remote sharing context associated with this plugin when available."
         },
+        "sharingEligibility": {
+          "$ref": "#/definitions/PluginSharingEligibility"
+        },
         "source": {
           "$ref": "#/definitions/PluginSource"
         }
@@ -474,6 +485,7 @@
         "installPolicy",
         "installed",
         "name",
+        "sharingEligibility",
         "source"
       ],
       "type": "object"

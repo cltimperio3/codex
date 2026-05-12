@@ -22,6 +22,7 @@ use codex_app_server_protocol::PluginSharePrincipalRole;
 use codex_app_server_protocol::PluginSharePrincipalType;
 use codex_app_server_protocol::PluginShareSaveResponse;
 use codex_app_server_protocol::PluginShareUpdateTargetsResponse;
+use codex_app_server_protocol::PluginSharingEligibility;
 use codex_app_server_protocol::PluginSource;
 use codex_app_server_protocol::PluginSummary;
 use codex_app_server_protocol::RequestId;
@@ -48,7 +49,7 @@ async fn plugin_share_save_uploads_local_plugin() -> Result<()> {
     let plugin_root = TempDir::new()?;
     let plugin_path = write_test_plugin(plugin_root.path(), "demo-plugin")?;
     let server = MockServer::start().await;
-    write_remote_plugin_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
+    write_plugin_sharing_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
     write_chatgpt_auth(
         codex_home.path(),
         ChatGptAuthFixture::new("chatgpt-token")
@@ -165,6 +166,7 @@ async fn plugin_share_save_uploads_local_plugin() -> Result<()> {
                     id: "plugins_123".to_string(),
                     name: "demo-plugin".to_string(),
                     share_context: Some(expected_share_context("plugins_123")),
+                    sharing_eligibility: PluginSharingEligibility::PersonalMarketplaceRequired,
                     source: PluginSource::Remote,
                     installed: true,
                     enabled: true,
@@ -182,12 +184,50 @@ async fn plugin_share_save_uploads_local_plugin() -> Result<()> {
 }
 
 #[tokio::test]
-async fn plugin_share_save_forwards_access_policy() -> Result<()> {
+async fn plugin_share_save_rejects_when_plugin_sharing_disabled() -> Result<()> {
     let codex_home = TempDir::new()?;
     let plugin_root = TempDir::new()?;
     let plugin_path = write_test_plugin(plugin_root.path(), "demo-plugin")?;
     let server = MockServer::start().await;
     write_remote_plugin_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
+
+    let mut mcp = McpProcess::new(codex_home.path()).await?;
+    timeout(DEFAULT_TIMEOUT, mcp.initialize()).await??;
+    let request_id = mcp
+        .send_raw_request(
+            "plugin/share/save",
+            Some(json!({
+                "pluginPath": AbsolutePathBuf::try_from(plugin_path)?,
+            })),
+        )
+        .await?;
+
+    let err = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+
+    assert_eq!(err.error.code, -32600);
+    assert_eq!(err.error.message, "plugin sharing is not enabled");
+    assert!(
+        !server
+            .received_requests()
+            .await
+            .expect("wiremock should record requests")
+            .iter()
+            .any(|request| request.url.path().contains("/plugins/workspace"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugin_share_save_forwards_access_policy() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let plugin_root = TempDir::new()?;
+    let plugin_path = write_test_plugin(plugin_root.path(), "demo-plugin")?;
+    let server = MockServer::start().await;
+    write_plugin_sharing_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
     write_chatgpt_auth(
         codex_home.path(),
         ChatGptAuthFixture::new("chatgpt-token")
@@ -285,7 +325,7 @@ async fn plugin_share_save_rejects_listed_discoverability() -> Result<()> {
     let plugin_root = TempDir::new()?;
     let plugin_path = write_test_plugin(plugin_root.path(), "demo-plugin")?;
     let server = MockServer::start().await;
-    write_remote_plugin_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
+    write_plugin_sharing_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
     write_chatgpt_auth(
         codex_home.path(),
         ChatGptAuthFixture::new("chatgpt-token")
@@ -327,7 +367,7 @@ async fn plugin_share_rejects_workspace_targets_from_client() -> Result<()> {
     let plugin_root = TempDir::new()?;
     let plugin_path = write_test_plugin(plugin_root.path(), "demo-plugin")?;
     let server = MockServer::start().await;
-    write_remote_plugin_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
+    write_plugin_sharing_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
     write_chatgpt_auth(
         codex_home.path(),
         ChatGptAuthFixture::new("chatgpt-token")
@@ -405,7 +445,7 @@ async fn plugin_share_save_rejects_access_policy_for_existing_plugin() -> Result
     let plugin_root = TempDir::new()?;
     let plugin_path = write_test_plugin(plugin_root.path(), "demo-plugin")?;
     let server = MockServer::start().await;
-    write_remote_plugin_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
+    write_plugin_sharing_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
     write_chatgpt_auth(
         codex_home.path(),
         ChatGptAuthFixture::new("chatgpt-token")
@@ -509,6 +549,7 @@ async fn plugin_share_list_returns_created_workspace_plugins() -> Result<()> {
                     id: "plugins_123".to_string(),
                     name: "demo-plugin".to_string(),
                     share_context: Some(expected_share_context("plugins_123")),
+                    sharing_eligibility: PluginSharingEligibility::Disabled,
                     source: PluginSource::Remote,
                     installed: true,
                     enabled: true,
@@ -728,6 +769,7 @@ async fn plugin_share_delete_removes_created_workspace_plugin() -> Result<()> {
                     id: "plugins_123".to_string(),
                     name: "demo-plugin".to_string(),
                     share_context: Some(expected_share_context("plugins_123")),
+                    sharing_eligibility: PluginSharingEligibility::Disabled,
                     source: PluginSource::Remote,
                     installed: true,
                     enabled: true,
@@ -754,6 +796,21 @@ chatgpt_base_url = "{base_url}"
 [features]
 plugins = true
 remote_plugin = true
+"#
+        ),
+    )
+}
+
+fn write_plugin_sharing_config(codex_home: &Path, base_url: &str) -> std::io::Result<()> {
+    std::fs::write(
+        codex_home.join("config.toml"),
+        format!(
+            r#"
+chatgpt_base_url = "{base_url}"
+
+[features]
+plugins = true
+plugin_sharing = true
 "#
         ),
     )
