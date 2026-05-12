@@ -1,9 +1,13 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use chrono::Utc;
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
+use codex_protocol::protocol::SandboxPolicy;
+use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::append_rollout_item_to_path;
@@ -11,6 +15,7 @@ use codex_rollout::append_thread_name;
 use codex_rollout::find_archived_thread_path_by_id_str;
 use codex_rollout::find_thread_path_by_id_str;
 use codex_rollout::read_session_meta_line;
+use codex_state::ThreadMetadataBuilder;
 
 use super::LocalThreadStore;
 use super::helpers::git_info_from_parts;
@@ -18,6 +23,7 @@ use super::live_writer;
 use crate::GitInfoPatch;
 use crate::ReadThreadParams;
 use crate::StoredThread;
+use crate::ThreadMetadataUpdate;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
@@ -32,25 +38,24 @@ pub(super) async fn update_thread_metadata(
     store: &LocalThreadStore,
     params: UpdateThreadMetadataParams,
 ) -> ThreadStoreResult<StoredThread> {
-    let field_count = usize::from(params.patch.name.is_some())
-        + usize::from(params.patch.memory_mode.is_some())
-        + usize::from(params.patch.git_info.is_some());
-    if field_count > 1 {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: "local thread store applies one metadata field per patch in this slice"
-                .to_string(),
-        });
+    let thread_id = params.thread_id;
+    let patch = params.patch;
+    if !patch.update.is_empty() {
+        let updated =
+            apply_metadata_update(store, thread_id, patch.update, params.include_archived).await?;
+        if patch.name.is_none() && patch.memory_mode.is_none() && patch.git_info.is_none() {
+            return Ok(updated);
+        }
     }
 
-    let thread_id = params.thread_id;
     if live_writer::rollout_path(store, thread_id).await.is_ok() {
         live_writer::persist_thread(store, thread_id).await?;
     }
     let resolved_rollout_path =
         resolve_rollout_path(store, thread_id, params.include_archived).await?;
-    let name = params.patch.name;
-    let git_info = params.patch.git_info;
-    if let Some(memory_mode) = params.patch.memory_mode {
+    let name = patch.name;
+    let git_info = patch.git_info;
+    if let Some(memory_mode) = patch.memory_mode {
         apply_thread_memory_mode(resolved_rollout_path.path.as_path(), thread_id, memory_mode)
             .await?;
     }
@@ -148,6 +153,236 @@ pub(super) async fn update_thread_metadata(
         thread.git_info = git_info_from_parts(sha, branch, origin_url);
     }
     Ok(thread)
+}
+
+async fn apply_metadata_update(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    update: ThreadMetadataUpdate,
+    include_archived: bool,
+) -> ThreadStoreResult<StoredThread> {
+    let fallback_update = update.clone();
+    let live_rollout_path = match live_writer::rollout_path(store, thread_id).await {
+        Ok(path) if tokio::fs::try_exists(path.as_path()).await.unwrap_or(false) => Some(path),
+        Ok(_) | Err(_) => None,
+    };
+    let rollout_path = update.rollout_path.clone().or(live_rollout_path);
+    let state_db = store.state_db().await;
+    let sqlite_write_result: ThreadStoreResult<()> = if let Some(state_db) = state_db.as_ref() {
+        let update = update.clone();
+        async {
+            let existing =
+                state_db
+                    .get_thread(thread_id)
+                    .await
+                    .map_err(|err| ThreadStoreError::Internal {
+                        message: format!("failed to read thread metadata for {thread_id}: {err}"),
+                    })?;
+            let mut metadata = existing.clone().unwrap_or_else(|| {
+                let created_at = update
+                    .created_at
+                    .or(update.updated_at)
+                    .unwrap_or_else(Utc::now);
+                let mut builder = ThreadMetadataBuilder::new(
+                    thread_id,
+                    rollout_path.clone().unwrap_or_default(),
+                    created_at,
+                    update.source.clone().unwrap_or(SessionSource::Unknown),
+                );
+                builder.model_provider = update.model_provider.clone();
+                builder.thread_source = update.thread_source.flatten();
+                builder.agent_nickname = update.agent_nickname.clone().flatten();
+                builder.agent_role = update.agent_role.clone().flatten();
+                builder.agent_path = update.agent_path.clone().flatten();
+                builder.cwd = update.cwd.clone().unwrap_or_default();
+                builder.cli_version = update.cli_version.clone();
+                builder.build(store.config.default_model_provider_id.as_str())
+            });
+            if let Some(rollout_path) = rollout_path {
+                metadata.rollout_path = rollout_path;
+            }
+            if let Some(preview) = update.preview
+                && metadata
+                    .preview
+                    .as_ref()
+                    .is_none_or(std::string::String::is_empty)
+            {
+                metadata.preview = Some(preview);
+            }
+            if let Some(title) = update.title
+                && metadata.title.is_empty()
+            {
+                metadata.title = title;
+            }
+            if let Some(model_provider) = update.model_provider {
+                metadata.model_provider = model_provider;
+            }
+            if let Some(model) = update.model {
+                metadata.model = Some(model);
+            }
+            if let Some(reasoning_effort) = update.reasoning_effort {
+                metadata.reasoning_effort = Some(reasoning_effort);
+            }
+            if let Some(created_at) = update.created_at {
+                metadata.created_at = created_at;
+            }
+            if let Some(updated_at) = update.updated_at {
+                metadata.updated_at = updated_at;
+            }
+            if let Some(source) = update.source {
+                metadata.source = enum_to_string(&source);
+            }
+            if let Some(thread_source) = update.thread_source {
+                metadata.thread_source = thread_source;
+            }
+            if let Some(agent_nickname) = update.agent_nickname {
+                metadata.agent_nickname = agent_nickname;
+            }
+            if let Some(agent_role) = update.agent_role {
+                metadata.agent_role = agent_role;
+            }
+            if let Some(agent_path) = update.agent_path {
+                metadata.agent_path = agent_path;
+            }
+            if let Some(cwd) = update.cwd {
+                metadata.cwd = cwd;
+            }
+            if let Some(cli_version) = update.cli_version {
+                metadata.cli_version = cli_version;
+            }
+            if let Some(approval_mode) = update.approval_mode {
+                metadata.approval_mode = enum_to_string(&approval_mode);
+            }
+            if let Some(sandbox_policy) = update.sandbox_policy {
+                metadata.sandbox_policy = enum_to_string(&sandbox_policy);
+            }
+            if let Some(token_usage) = update.token_usage {
+                metadata.tokens_used = token_usage.total_tokens.max(0);
+            }
+            if let Some(first_user_message) = update.first_user_message
+                && metadata
+                    .first_user_message
+                    .as_ref()
+                    .is_none_or(std::string::String::is_empty)
+            {
+                metadata.first_user_message = Some(first_user_message);
+            }
+            if let Some(git_info) = update.git_info {
+                if existing
+                    .as_ref()
+                    .is_none_or(|existing| existing.git_sha.is_none())
+                {
+                    metadata.git_sha = git_info.commit_hash.as_ref().map(|sha| sha.0.clone());
+                }
+                if existing
+                    .as_ref()
+                    .is_none_or(|existing| existing.git_branch.is_none())
+                {
+                    metadata.git_branch = git_info.branch.clone();
+                }
+                if existing
+                    .as_ref()
+                    .is_none_or(|existing| existing.git_origin_url.is_none())
+                {
+                    metadata.git_origin_url = git_info.repository_url;
+                }
+            }
+            state_db
+                .upsert_thread(&metadata)
+                .await
+                .map_err(|err| ThreadStoreError::Internal {
+                    message: format!("failed to update thread metadata for {thread_id}: {err}"),
+                })?;
+            if let Some(memory_mode) = update.memory_mode {
+                state_db
+                    .set_thread_memory_mode(thread_id, memory_mode_as_str(memory_mode))
+                    .await
+                    .map_err(|err| ThreadStoreError::Internal {
+                        message: format!("failed to update memory mode for {thread_id}: {err}"),
+                    })?;
+            }
+            if let Some(dynamic_tools) = update.dynamic_tools {
+                state_db
+                    .persist_dynamic_tools(thread_id, Some(dynamic_tools.as_slice()))
+                    .await
+                    .map_err(|err| ThreadStoreError::Internal {
+                        message: format!("failed to update dynamic tools for {thread_id}: {err}"),
+                    })?;
+            }
+            Ok(())
+        }
+        .await
+    } else {
+        Ok(())
+    };
+    let sqlite_write_succeeded = match (state_db.is_some(), sqlite_write_result) {
+        (true, Ok(())) => true,
+        (true, Err(err)) => return Err(err),
+        (false, Ok(())) => false,
+        (false, Err(err)) => return Err(err),
+    };
+
+    let read_result = read_thread::read_thread(
+        store,
+        ReadThreadParams {
+            thread_id,
+            include_archived,
+            include_history: false,
+        },
+    )
+    .await;
+    if sqlite_write_succeeded {
+        read_result
+    } else {
+        read_result.or_else(|_| Ok(fallback_metadata_update_thread(thread_id, fallback_update)))
+    }
+}
+
+fn fallback_metadata_update_thread(
+    thread_id: ThreadId,
+    update: ThreadMetadataUpdate,
+) -> StoredThread {
+    let now = Utc::now();
+    let created_at = update.created_at.unwrap_or(now);
+    StoredThread {
+        thread_id,
+        rollout_path: update.rollout_path,
+        forked_from_id: None,
+        preview: update
+            .preview
+            .or(update.first_user_message.clone())
+            .unwrap_or_default(),
+        name: None,
+        model_provider: update.model_provider.unwrap_or_default(),
+        model: update.model,
+        reasoning_effort: update.reasoning_effort,
+        created_at,
+        updated_at: update.updated_at.unwrap_or(created_at),
+        archived_at: None,
+        cwd: update.cwd.unwrap_or_default(),
+        cli_version: update.cli_version.unwrap_or_default(),
+        source: update.source.unwrap_or(SessionSource::Unknown),
+        thread_source: update.thread_source.flatten(),
+        agent_nickname: update.agent_nickname.flatten(),
+        agent_role: update.agent_role.flatten(),
+        agent_path: update.agent_path.flatten(),
+        git_info: update.git_info,
+        approval_mode: update.approval_mode.unwrap_or(AskForApproval::OnRequest),
+        sandbox_policy: update
+            .sandbox_policy
+            .unwrap_or_else(SandboxPolicy::new_read_only_policy),
+        token_usage: update.token_usage,
+        first_user_message: update.first_user_message,
+        history: None,
+    }
+}
+
+fn enum_to_string<T: serde::Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(value)) => value,
+        Ok(other) => other.to_string(),
+        Err(_) => String::new(),
+    }
 }
 
 async fn apply_thread_git_info(
@@ -855,44 +1090,173 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_thread_metadata_rejects_multi_field_patch_without_partial_write() {
+    async fn update_thread_metadata_applies_combined_explicit_patch() {
         let home = TempDir::new().expect("temp dir");
-        let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            home.path().to_path_buf(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = LocalThreadStore::new(config, Some(runtime.clone()));
         let uuid = Uuid::from_u128(305);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
         let path =
             write_session_file(home.path(), "2025-01-03T15-30-00", uuid).expect("session file");
-        let original = std::fs::read_to_string(&path).expect("read rollout");
 
-        let err = store
+        let thread = store
             .update_thread_metadata(UpdateThreadMetadataParams {
                 thread_id,
                 patch: ThreadMetadataPatch {
-                    name: Some("Should not persist".to_string()),
+                    name: Some("Combined metadata".to_string()),
                     memory_mode: Some(ThreadMemoryMode::Disabled),
+                    git_info: Some(GitInfoPatch {
+                        branch: Some(Some("combined".to_string())),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 include_archived: false,
             })
             .await
-            .expect_err("multi-field patch should fail");
+            .expect("combined patch should apply");
 
-        assert!(matches!(err, ThreadStoreError::InvalidRequest { .. }));
+        assert_eq!(thread.name.as_deref(), Some("Combined metadata"));
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read rollout"),
-            original
+            thread.git_info.expect("git info").branch.as_deref(),
+            Some("combined")
         );
+        let appended = last_rollout_item(path.as_path());
+        assert_eq!(appended["type"], "session_meta");
+        assert_eq!(appended["payload"]["memory_mode"], "disabled");
+        assert_eq!(appended["payload"]["git"]["branch"], "combined");
         let latest_name = codex_rollout::find_thread_name_by_id(home.path(), &thread_id)
             .await
             .expect("find thread name");
-        assert_eq!(latest_name, None);
+        assert_eq!(latest_name.as_deref(), Some("Combined metadata"));
+        let memory_mode = runtime
+            .get_thread_memory_mode(thread_id)
+            .await
+            .expect("thread memory mode should be readable");
+        assert_eq!(memory_mode.as_deref(), Some("disabled"));
+    }
+
+    #[tokio::test]
+    async fn observed_metadata_does_not_overwrite_user_name() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            home.path().to_path_buf(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = LocalThreadStore::new(config, Some(runtime));
+        let uuid = Uuid::from_u128(306);
+        let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
+        write_session_file(home.path(), "2025-01-03T15-45-00", uuid).expect("session file");
+
+        store
+            .update_thread_metadata(UpdateThreadMetadataParams {
+                thread_id,
+                patch: ThreadMetadataPatch {
+                    name: Some("User chosen name".to_string()),
+                    ..Default::default()
+                },
+                include_archived: false,
+            })
+            .await
+            .expect("set explicit name");
+
+        let thread = store
+            .update_thread_metadata(UpdateThreadMetadataParams {
+                thread_id,
+                patch: ThreadMetadataPatch {
+                    update: ThreadMetadataUpdate {
+                        title: Some("Derived first message".to_string()),
+                        preview: Some("Derived first message".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                include_archived: false,
+            })
+            .await
+            .expect("apply observed metadata");
+
+        assert_eq!(thread.name.as_deref(), Some("User chosen name"));
+    }
+
+    #[tokio::test]
+    async fn observed_metadata_does_not_overwrite_existing_preview_or_first_user_message() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            home.path().to_path_buf(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = LocalThreadStore::new(config, Some(runtime.clone()));
+        let uuid = Uuid::from_u128(313);
+        let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
+        write_session_file(home.path(), "2025-01-03T19-00-00", uuid).expect("session file");
+
+        store
+            .update_thread_metadata(UpdateThreadMetadataParams {
+                thread_id,
+                patch: ThreadMetadataPatch {
+                    update: ThreadMetadataUpdate {
+                        preview: Some("Original preview".to_string()),
+                        first_user_message: Some("Original first message".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                include_archived: false,
+            })
+            .await
+            .expect("set observed metadata");
+
+        let thread = store
+            .update_thread_metadata(UpdateThreadMetadataParams {
+                thread_id,
+                patch: ThreadMetadataPatch {
+                    update: ThreadMetadataUpdate {
+                        preview: Some("Later preview".to_string()),
+                        first_user_message: Some("Later first message".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                include_archived: false,
+            })
+            .await
+            .expect("apply later observed metadata");
+
+        assert_eq!(thread.preview, "Original preview");
+        assert_eq!(
+            thread.first_user_message.as_deref(),
+            Some("Original first message")
+        );
+        let metadata = runtime
+            .get_thread(thread_id)
+            .await
+            .expect("sqlite metadata read")
+            .expect("sqlite metadata");
+        assert_eq!(metadata.preview.as_deref(), Some("Original preview"));
+        assert_eq!(
+            metadata.first_user_message.as_deref(),
+            Some("Original first message")
+        );
     }
 
     #[tokio::test]
     async fn update_thread_metadata_keeps_archived_thread_archived_in_sqlite() {
         let home = TempDir::new().expect("temp dir");
         let config = test_config(home.path());
-        let uuid = Uuid::from_u128(306);
+        let uuid = Uuid::from_u128(307);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
         let archived_path = write_archived_session_file(home.path(), "2025-01-03T16-00-00", uuid)
             .expect("archived session file");

@@ -9,6 +9,7 @@ mod in_memory;
 mod live_thread;
 mod local;
 mod store;
+mod thread_metadata_sync;
 mod types;
 
 pub use error::ThreadStoreError;
@@ -42,6 +43,7 @@ pub use types::StoredTurnItemsView;
 pub use types::StoredTurnStatus;
 pub use types::ThreadEventPersistenceMode;
 pub use types::ThreadMetadataPatch;
+pub use types::ThreadMetadataUpdate;
 pub use types::ThreadPage;
 pub use types::ThreadPersistenceMetadata;
 pub use types::ThreadSortKey;
