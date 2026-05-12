@@ -159,10 +159,7 @@ async fn apply_metadata_update(
     update: ThreadMetadataUpdate,
     include_archived: bool,
 ) -> ThreadStoreResult<StoredThread> {
-    let live_rollout_path = match live_writer::rollout_path(store, thread_id).await {
-        Ok(path) if tokio::fs::try_exists(path.as_path()).await.unwrap_or(false) => Some(path),
-        Ok(_) | Err(_) => None,
-    };
+    let live_rollout_path = live_writer::rollout_path(store, thread_id).await.ok();
     let mut rollout_path = update.rollout_path.clone().or(live_rollout_path);
     let state_db = store.state_db().await;
     let sqlite_write_result: ThreadStoreResult<()> = if let Some(state_db) = state_db.as_ref() {
